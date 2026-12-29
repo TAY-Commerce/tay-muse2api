@@ -1,0 +1,1593 @@
+diff --git a/src/muse2api/accounts/pool.py b/src/muse2api/accounts/pool.py
+index 8754195..51bafde 100644
+--- a/src/muse2api/accounts/pool.py
++++ b/src/muse2api/accounts/pool.py
+@@ -17,10 +17,13 @@ import types
+ from collections import defaultdict
+ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable
+ from contextlib import AbstractAsyncContextManager
++from datetime import datetime, timedelta
+ from functools import wraps
+ from typing import Any, Protocol, TypeVar, cast
+ 
+-from ..errors import NoAccountAvailable, UpstreamAuthError, UpstreamQuotaError, UpstreamTimeout
++from ..errors import (
++    NoAccountAvailable, UpstreamAuthError, UpstreamNotConnected, UpstreamQuotaError, UpstreamRefused, UpstreamTimeout,
++)
+ from .model import Account, AccountStatus
+ from .store import AccountStore
+ 
+@@ -70,6 +73,95 @@ def note_wake(acc: Account, session_meta: dict[str, Any]) -> None:
+     acc.meta["kind_blocked_until"] = blocks
+ 
+ 
++# ---------------------------------------------------------------- fitness
++RESULTS_KEPT = 10
++RESULT_MAX_AGE = 24 * 3600
++REST_AFTER_FAILURES = 3
++REST_SECONDS = 1800
++REST_MAX_SECONDS = 6 * 3600
++REST_HELP_AFTER = 600  # since its last failure; then a resting account may take an order all others are too busy for
++LIMIT_WAIT_SECONDS = 3600  # not asked at all
++LIMIT_REST_SECONDS = 6 * 3600  # asked only when nobody else is left
++LIMIT_REST_MAX_SECONDS = 24 * 3600
++
++
++def _results(acc: Account) -> list[list[float]]:
++    raw = acc.meta.get("results")
++    return cast(list[list[float]], raw) if isinstance(raw, list) else []
++
++
++def _limits(acc: Account) -> dict[str, dict[str, float]]:
++    """Per kind ("video", "image"): when muse.ai last said the limit is reached, and until when to rest."""
++    raw = acc.meta.get("limits")
++    return cast(dict[str, dict[str, float]], raw) if isinstance(raw, dict) else {}
++
++
++def note_result(acc: Account, error: BaseException | None, kind: str | None = None) -> None:
++    """Remember the last outcomes. After ``REST_AFTER_FAILURES`` failures in a row the account
++    rests, twice as long after every further one; a success ends that. "Out of quota" rests it
++    at once and for longer, but only for that kind: the limit on videos covers seven days, the
++    usage page does not show it, and images can still be made. A refusal of the request itself (``UpstreamRefused``) or a lost connection says nothing about the account."""
++    if isinstance(error, (UpstreamRefused, UpstreamNotConnected)):
++        return
++    now = time.time()
++    results = [*_results(acc), [now, 0 if error else 1]][-RESULTS_KEPT:]
++    acc.meta["results"] = results
++    if error is None:
++        acc.meta.pop("rest_until", None)
++        if kind:
++            _limits(acc).pop(kind, None)
++        return
++    if isinstance(error, UpstreamQuotaError):
++        if kind:
++            hits = int(_limits(acc).get(kind, {}).get("hits", 0)) + 1
++            rest = min(LIMIT_REST_SECONDS * 2 ** (hits - 1), LIMIT_REST_MAX_SECONDS)
++            acc.meta["limits"] = {**_limits(acc), kind: {"at": now, "until": now + rest, "hits": hits}}
++        return
++    streak = next((i for i, (_, ok) in enumerate(reversed(results)) if ok), len(results))
++    if streak >= REST_AFTER_FAILURES:
++        rest = min(REST_SECONDS * 2 ** (streak - REST_AFTER_FAILURES), REST_MAX_SECONDS)
++        acc.meta["rest_until"] = now + rest
++        log.warning("account %s failed %d times in a row, resting for %ds", acc.id, streak, rest)
++
++
++def quota_used(acc: Account, now: float) -> float:
++    """Weekly quota used in percent; 0 when never read or when the week has started over since."""
++    quota = acc.meta.get("quota")
++    if not isinstance(quota, dict) or quota.get("weekly_used_pct") is None:
++        return 0.0
++    read_at = datetime.fromtimestamp(float(quota.get("checked_at") or now))
++    try:  # "Dec 29", without a year
++        resets = datetime.strptime(f"{quota.get('resets_at')} {read_at.year}", "%b %d %Y")
++        if resets < read_at - timedelta(days=2):
++            resets = resets.replace(year=read_at.year + 1)
++        if now > (resets + timedelta(days=1)).timestamp():
++            return 0.0
++    except ValueError:
++        pass
++    return float(quota["weekly_used_pct"])
++
++
++def _weakness(acc: Account, now: float) -> float:
++    """0 for a healthy account, 1 for one with no quota left or with only failures lately."""
++    recent = [ok for at, ok in _results(acc) if now - at < RESULT_MAX_AGE]
++    failed = recent.count(0) / max(len(recent), REST_AFTER_FAILURES)
++    return min(max(quota_used(acc, now) / 100, failed), 1.0)
++
++
++def _spent(acc: Account, now: float, kind: str | None) -> bool:
++    return bool(kind and _limits(acc).get(kind, {}).get("until", 0) > now) or quota_used(acc, now) >= 100
++
++
++def unfit(acc: Account, now: float, kind: str | None = None) -> bool:
++    return _spent(acc, now, kind) or float(acc.meta.get("rest_until") or 0) > now
++
++
++def can_help(acc: Account, now: float, kind: str | None = None) -> bool:
++    """Resting only because it failed, and not a moment ago: better than letting an order wait."""
++    results = _results(acc)
++    return not _spent(acc, now, kind) and (not results or now - results[-1][0] >= REST_HELP_AFTER)
++
++
+ # ---------------------------------------------------------------- strategies
+ class Strategy(Protocol):
+     def choose(self, candidates: list[Account], hint: str | None) -> Account: ...
+@@ -91,6 +183,31 @@ class LRUStrategy:
+         return min(candidates, key=lambda a: a.last_used_at)
+ 
+ 
++class FairStrategy:
++    """Takes turns. A turn costs an account 1, and up to 2 when its quota is nearly used or its
++    recent orders failed, so a weak account works less but never sits idle. The account lent
++    last waits while another one is free. An account that was away joins at the current turn:
++    it does not have to catch up with a burst of orders."""
++
++    def __init__(self) -> None:
++        self._turn: dict[str, float] = {}
++        self._now = 0.0
++        self._last: str | None = None
++
++    def choose(self, candidates: list[Account], hint: str | None = None) -> Account:
++        _ = hint
++        others = [a for a in candidates if a.id != self._last] or candidates
++
++        def turn(acc: Account) -> float:
++            return max(self._turn.get(acc.id, 0.0), self._now)
++
++        acc = min(others, key=lambda a: (turn(a), a.last_used_at))
++        start = turn(acc)
++        self._turn[acc.id] = start + 1 + _weakness(acc, time.time())
++        self._now, self._last = start, acc.id
++        return acc
++
++
+ class AffinityStrategy:
+     """Sticks a hint (e.g. conversation id / user id) to the account that served it last,
+     so a driver can reuse warm browser tabs or upstream threads. Falls back to LRU."""
+@@ -117,6 +234,7 @@ STRATEGIES: dict[str, type] = {
+     "round_robin": RoundRobinStrategy,
+     "lru": LRUStrategy,
+     "affinity": AffinityStrategy,
++    "fair": FairStrategy,
+ }
+ 
+ 
+@@ -246,6 +364,13 @@ class AccountPool:
+         blocked = {a.id for a in usable if _kind_blocked_until(a, kind) > now}
+         return set() if len(blocked) == len(usable) else blocked
+ 
++    def _unfit(self, excluded: set[str], now: float, kind: str | None) -> set[str]:
++        """Ids of accounts to leave alone: resting after failures, or out of weekly quota.
++        Empty when no other account could serve, so an order is never turned down for it."""
++        usable = [a for a in self._accounts.values() if a.id not in excluded and a.is_available(now)]
++        out = {a.id for a in usable if unfit(a, now, kind)}
++        return set() if len(out) == len(usable) else out
++
+     def _candidates(
+         self, exclude: Iterable[str], kind: str | None = None,
+     ) -> tuple[list[Account], bool, float | None]:
+@@ -253,6 +378,10 @@ class AccountPool:
+         earliest time a cooling account comes back, if any)."""
+         now = time.time()
+         excluded = set(exclude) | self._kind_blocked(kind, now)
++        unfit_ids = self._unfit(excluded, now, kind)
++        helpers = [a for a in self._accounts.values() if a.id in unfit_ids and can_help(a, now, kind)
++                   and self._inflight[a.id] < self.max_concurrency]
++        excluded |= unfit_ids
+         free: list[Account] = []
+         busy = False
+         back_at: float | None = None
+@@ -262,12 +391,29 @@ class AccountPool:
+             if not acc.is_available(now):  # cooling down
+                 back_at = acc.cooldown_until if back_at is None else min(back_at, acc.cooldown_until)
+                 continue
++            limit_ends = _limits(acc).get(kind or "", {}).get("at", 0) + LIMIT_WAIT_SECONDS
++            if limit_ends > now:  # just told us it cannot make this kind
++                back_at = limit_ends if back_at is None else min(back_at, limit_ends)
++                continue
+             if self._inflight[acc.id] >= self.max_concurrency:
+                 busy = True
+                 continue
+             free.append(acc)
++        if busy and not free:
++            free = helpers
+         return free, busy, back_at
+ 
++    def capacity(self, kind: str) -> int:
++        """How many orders of ``kind`` the accounts could work on at the same time now, busy ones included."""
++        now = time.time()
++        excluded = self._kind_blocked(kind, now)
++        unfit_ids = self._unfit(excluded, now, kind)
++        return self.max_concurrency * sum(
++            1 for a in self._accounts.values()
++            if a.id not in excluded and a.is_available(now)
++            and _limits(a).get(kind, {}).get("at", 0) + LIMIT_WAIT_SECONDS <= now
++            and (a.id not in unfit_ids or can_help(a, now, kind)))
++
+     def has_alternative(self, exclude: Iterable[str], kind: str | None = None) -> bool:
+         """Whether an enabled, valid account exists outside ``exclude`` (busy or cooling counts)
+         that is not blocked for ``kind``."""
+@@ -318,14 +464,16 @@ class AccountPool:
+                 except asyncio.TimeoutError:
+                     continue
+ 
+-    async def release(self, account: Account, error: BaseException | None = None) -> None:
++    async def release(self, account: Account, error: BaseException | None = None,
++                      kind: str | None = None) -> None:
+         async with self._cond:
+             self._inflight[account.id] = max(0, self._inflight[account.id] - 1)
+-            self._apply_result(account, error)
++            self._apply_result(account, error, kind)
+             self._cond.notify_all()
+         await self.persist()
+ 
+-    def _apply_result(self, acc: Account, error: BaseException | None) -> None:
++    def _apply_result(self, acc: Account, error: BaseException | None, kind: str | None = None) -> None:
++        note_result(acc, error, kind)
+         if error is None:
+             acc.success_count += 1
+             acc.last_error = None
+@@ -337,12 +485,14 @@ class AccountPool:
+         if isinstance(error, UpstreamAuthError):
+             acc.status = AccountStatus.INVALID
+             log.warning("account %s marked invalid: %s", acc.id, error)
++        elif isinstance(error, UpstreamQuotaError) and kind:
++            log.warning("account %s has reached its %s limit", acc.id, kind)
+         elif isinstance(error, UpstreamQuotaError):
+             acc.status = AccountStatus.COOLING
+             acc.cooldown_until = time.time() + max(self.cooldown, 3600)
+             log.warning("account %s out of quota, cooling down", acc.id)
+-        elif isinstance(error, UpstreamTimeout):
+-            # muse.ai being slow says nothing about the account; cooling it down
++        elif isinstance(error, (UpstreamTimeout, UpstreamNotConnected)):
++            # muse.ai being slow or out of reach says nothing about the account; cooling it down
+             # would only fail the other requests running on it in parallel.
+             pass
+         elif getattr(error, "retryable", False):
+@@ -364,4 +514,4 @@ class AccountPool:
+             lease.error = lease.error or exc
+             raise
+         finally:
+-            await self.release(acc, lease.error)
++            await self.release(acc, lease.error, kind)
+diff --git a/src/muse2api/api/routes/admin.py b/src/muse2api/api/routes/admin.py
+index d06b9c3..b47f6bc 100644
+--- a/src/muse2api/api/routes/admin.py
++++ b/src/muse2api/api/routes/admin.py
+@@ -119,7 +119,8 @@ async def status(svc: Annotated[Services, Depends(get_services)]) -> dict[str, A
+ 
+ @router.get("/accounts")
+ async def list_accounts(svc: Annotated[Services, Depends(get_services)]) -> dict[str, Any]:
+-    return {"data": [a.public() for a in svc.pool.all()]}
++    return {"data": [a.public() for a in svc.pool.all()],
++            "capacity": {kind: svc.pool.capacity(kind) for kind in ("video", "image")}}
+ 
+ 
+ @router.post("/accounts")
+@@ -188,6 +189,8 @@ async def reset_account(account_id: str, svc: Annotated[Services, Depends(get_se
+     acc.status, acc.cooldown_until, acc.last_error = AccountStatus.ACTIVE, 0.0, None
+     acc.meta.pop("kind_blocked_until", None)  # e.g. video after an unconfirmed VM wake
+     acc.meta.pop("wake_blocked_until", None)
++    for key in ("rest_until", "limits", "results"):
++        acc.meta.pop(key, None)
+     await svc.pool.upsert(acc)
+     return {"account": acc.public()}
+ 
+diff --git a/src/muse2api/config.py b/src/muse2api/config.py
+index 329342e..e94ff12 100644
+--- a/src/muse2api/config.py
++++ b/src/muse2api/config.py
+@@ -11,7 +11,7 @@ from pydantic import Field, field_validator
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ 
+ DriverName = Literal["mock", "browser", "http"]
+-PoolStrategyName = Literal["round_robin", "lru", "affinity"]
++PoolStrategyName = Literal["round_robin", "lru", "affinity", "fair"]
+ 
+ # Ad/analytics pixels and payment telemetry a muse.ai page embeds; none is needed to chat.
+ DEFAULT_BLOCK_HOSTS = ",".join((
+diff --git a/src/muse2api/drivers/browser/chromium.py b/src/muse2api/drivers/browser/chromium.py
+index 83f43b3..9d8441c 100644
+--- a/src/muse2api/drivers/browser/chromium.py
++++ b/src/muse2api/drivers/browser/chromium.py
+@@ -142,7 +142,7 @@ class ProcessScan:
+ def _run_scan_command(argv: list[str], timeout: float = 15) -> tuple[str, str | None]:
+     """Run an enumeration command; (stdout, error) — error is None on success."""
+     try:
+-        done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
++        done = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout)
+     except subprocess.TimeoutExpired:
+         return "", f"{argv[0]} process scan timed out after {timeout:g}s"
+     except OSError as exc:
+diff --git a/src/muse2api/drivers/browser/dom.py b/src/muse2api/drivers/browser/dom.py
+index 92c1c0b..d583ccc 100644
+--- a/src/muse2api/drivers/browser/dom.py
++++ b/src/muse2api/drivers/browser/dom.py
+@@ -24,6 +24,8 @@ FILE_INPUT = 'input[type="file"]'
+ LOGIN_HINTS = ("log in", "sign in", "create an account", "use another account")
+ QUOTA_HINTS = ("out of credits", "usage limit", "limit reached", "token limit")
+ STALL_HINTS = ("Still sending", "Connecting...")
++# Under a message that has not reached the workspace: the first after about 5s, the second when the page gives up.
++UNDELIVERED_LABELS = ("Still sending", "Delivery not confirmed")
+ 
+ 
+ def q(value: str) -> str:
+@@ -73,17 +75,23 @@ CHAT_STATE = f"""(() => {{
+   const lastHtml = bubbles.length ? (bubbles[bubbles.length - 1].innerHTML || '') : '';
+   const atts = [...document.querySelectorAll({q(ATTACHMENT)})].map(a => {{
+     const v = a.querySelector('video'), i = a.querySelector('img');
+-    const m = v || i;
++    const tid = a.getAttribute('data-testid') || '';
++    // muse.ai shows a finished video as a poster tile (an <img>, no <video>) that
++    // opens a viewer on click. Report it as a video that is not ready yet.
++    const tile = !v && tid.endsWith('-video');
++    const m = tile ? null : (v || i);
+     return {{
+-      tid: a.getAttribute('data-testid') || '',
+-      kind: v ? 'video' : (i ? 'image' : 'unknown'),
++      tid, tile,
++      kind: (v || tile) ? 'video' : (i ? 'image' : 'unknown'),
+       src: m ? (m.currentSrc || m.src || '') : '',
+       w: m ? (m.videoWidth || m.naturalWidth || 0) : 0,
+       h: m ? (m.videoHeight || m.naturalHeight || 0) : 0,
+     }};
+   }});
+   const tail = document.body ? document.body.innerText.slice(-600) : '';
+-  return {{ agentCount: bubbles.length, lastText: last, lastHtml,
++  const undelivered = [...document.querySelectorAll('[role="status"], [role="alert"]')]
++    .filter(e => {json.dumps(UNDELIVERED_LABELS)}.includes((e.textContent || '').trim())).length;
++  return {{ undelivered, agentCount: bubbles.length, lastText: last, lastHtml,
+             generating: !!document.querySelector({q(STOP_BUTTON)}),
+             approval: !!document.querySelector({q(APPROVAL_CARD)}),
+             attachments: atts, tail }};
+@@ -169,6 +177,57 @@ def attach_file(b64: str, mime: str, filename: str) -> str:
+ }})()"""
+ 
+ 
++def open_video_tile(index: int) -> str:
++    """Click the ``index``-th attachment (a video poster tile) and wait for the viewer's
++    <video> to load; returns {ok, src, w, h} or {ok: false, err}. Only a video inside the
++    viewer counts: muse.ai's animated avatar elsewhere on the page is a <video> too, and
++    it can load again at any moment."""
++    return f"""(async () => {{
++  try {{
++    const a = document.querySelectorAll({q(ATTACHMENT)})[{int(index)}];
++    if (!a) return {{ ok: false, err: 'no attachment' }};
++    const before = new Set([...document.querySelectorAll('video')]);
++    (a.querySelector('[role="button"]') || a).click();
++    for (let n = 0; n < 40; n++) {{
++      await new Promise(r => setTimeout(r, 250));
++      const v = [...document.querySelectorAll('[role="dialog"] video')].find(
++        e => !before.has(e) && (e.currentSrc || e.src) && e.readyState >= 1);
++      if (v) return {{ ok: true, src: v.currentSrc || v.src, w: v.videoWidth, h: v.videoHeight }};
++    }}
++    return {{ ok: false, err: 'viewer showed no video' }};
++  }} catch (e) {{ return {{ ok: false, err: String(e) }}; }}
++}})()"""
++
++
++def open_image(src: str) -> str:
++    """Open a finished image and wait for the full-size one: the chat itself shows a copy
++    about 500 px wide. Returns {ok, src, w, h} or {ok: false, err}."""
++    return f"""(async () => {{
++  try {{
++    const small = [...document.querySelectorAll({q(ATTACHMENT)} + ' img')].find(
++      e => (e.currentSrc || e.src) === {q(src)});
++    const open = small && small.closest('button, [role="button"]');
++    if (!open) return {{ ok: false, err: 'image cannot be opened' }};
++    const before = new Set([...document.querySelectorAll('img')]);
++    open.click();
++    for (let n = 0; n < 60; n++) {{
++      await new Promise(r => setTimeout(r, 250));
++      const big = [...document.querySelectorAll('[role="dialog"] img')].find(
++        e => !before.has(e) && e.complete && e.naturalWidth > small.naturalWidth);
++      if (big) return {{ ok: true, src: big.currentSrc || big.src, w: big.naturalWidth, h: big.naturalHeight }};
++    }}
++    return {{ ok: false, err: 'viewer showed no larger image' }};
++  }} catch (e) {{ return {{ ok: false, err: String(e) }}; }}
++}})()"""
++
++
++# Close a media viewer opened by open_video_tile or open_image.
++CLOSE_VIEWER = """(() => {
++  document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', code: 'Escape', bubbles: true}));
++  return true;
++})()"""
++
++
+ def fetch_as_base64(url: str) -> str:
+     """Fetch a (possibly blob:) URL inside the page context and return base64 bytes."""
+     return f"""(async () => {{
+diff --git a/src/muse2api/drivers/browser/driver.py b/src/muse2api/drivers/browser/driver.py
+index 6e6fce4..cdb448f 100644
+--- a/src/muse2api/drivers/browser/driver.py
++++ b/src/muse2api/drivers/browser/driver.py
+@@ -18,6 +18,7 @@ import base64
+ import contextlib
+ import logging
+ import os
++import re
+ import subprocess
+ import time
+ from collections.abc import AsyncIterator, Callable
+@@ -36,6 +37,8 @@ from ...errors import (
+     UpstreamError,
+     UpstreamQuotaError,
+     UpstreamRefused,
++    UpstreamNotConnected,
++    UpstreamNotDelivered,
+     UpstreamTimeout,
+ )
+ from ...upstream import muse
+@@ -54,6 +57,7 @@ from . import dom, html_markdown
+ from .cdp import CDPError, CDPSession
+ from .chromium import ChromiumProcess, blocked_url_patterns, find_chromium
+ from .html_markdown import html_to_markdown
++from .workspace import Workspace
+ 
+ log = logging.getLogger(__name__)
+ 
+@@ -87,6 +91,13 @@ def quota_cache_seconds() -> float:
+         return QUOTA_CACHE_SECONDS
+ 
+ 
++# muse.ai saying this account cannot make the file at all, so nothing was made.
++_ACCOUNT_CANNOT = re.compile(
++    r"(video|image|generation|weekly|7-day|usage) limit\b.{0,60}\b(reached|hit|exceeded|used up)|"
++    r"(reached|hit|exceeded|blocked by)\b.{0,30}\b(video|image|generation|weekly|7-day|usage) limit|"
++    r"(isn.t|is not|not) available\b.{0,60}\b(country|region)", re.IGNORECASE | re.DOTALL)
++
++
+ class AccountBusy(Muse2APIError):
+     """Every tab of the account is serving a request; a quota read never takes one over."""
+ 
+@@ -162,6 +173,7 @@ class Tab:
+     stale: bool = False
+     """Cookies were renewed; close this tab once it is idle."""
+     closed: bool = False
++    workspace: Workspace = field(default_factory=Workspace)
+ 
+     @property
+     def has_state(self) -> bool:
+@@ -386,6 +398,8 @@ class BrowserDriver(MuseDriver):
+         session = await CDPSession.connect(
+             f"ws://127.0.0.1:{self._chromium.port}/devtools/page/{target_id}",
+         )
++        workspace = Workspace()
++        workspace.watch(session)
+         for domain in ("Page", "Runtime", "Network"):
+             await session.send(f"{domain}.enable")
+         if hosts := self.settings.block_hosts:
+@@ -396,7 +410,7 @@ class BrowserDriver(MuseDriver):
+         await session.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
+         await session.send("Page.setWebLifecycleState", {"state": "active"})
+         await self._set_cookies(session, account)
+-        return Tab(account.id, context_id, target_id, session)
++        return Tab(account.id, context_id, target_id, session, workspace=workspace)
+ 
+     async def _close_tab(self, tab: Tab) -> None:
+         """Idempotent; marks the tab closed first so a cancelled close never leaves it
+@@ -574,9 +588,9 @@ class BrowserDriver(MuseDriver):
+                     return True
+         return False
+ 
+-    async def _new_thread(self, tab: Tab) -> None:
++    async def _new_thread(self, tab: Tab, *, reload: bool = False) -> None:
+         self._forget(tab)
+-        if await self._soft_new_thread(tab):
++        if not reload and await self._soft_new_thread(tab):
+             return
+         await tab.session.send("Page.navigate", {"url": muse.NEW_THREAD_URL})
+         deadline = time.monotonic() + self.settings.page_ready_timeout
+@@ -679,13 +693,72 @@ class BrowserDriver(MuseDriver):
+                      tab.thread_url or "new thread", snippet)
+         return state
+ 
++    # A page connects within about 6s of loading, a sleeping workspace needs 10-30s.
++    _CONNECT_TIMEOUT = 45.0
++    _CONNECT_AFTER_READY = 10.0
++
++    async def _connected_thread(self, tab: Tab) -> dict[str, Any]:
++        """A blank thread on a page that can deliver a message, reloading the page when it cannot.
++
++        Also reloads a page that still holds an undelivered message: it could go out later and its file
++        would be taken for the next request's."""
++        started = time.monotonic()
++        reload = not await self._can_deliver(tab)
++        if reload:
++            log.info("loading the page of %s: no usable line to its workspace", tab.account_id)
++            tab.workspace.reset()
++        await self._new_thread(tab, reload=reload)
++        # Without a reload this ends at once, unless the router was missing and the page was loaded after all.
++        deadline = max(started + self._CONNECT_TIMEOUT, time.monotonic() + self._CONNECT_AFTER_READY)
++        while not tab.workspace.connected and time.monotonic() < deadline:
++            await asyncio.sleep(0.25)
++        await self._require_ready_to_send(tab)
++        return await self._state(tab)
++
++    @staticmethod
++    async def _can_deliver(tab: Tab) -> bool:
++        """The page as the last request left it is connected and holds no undelivered message."""
++        if not tab.workspace.connected:
++            return False
++        try:  # not _state(): the last reply's text must not count against this request
++            state: dict[str, Any] = await tab.session.evaluate(dom.CHAT_STATE, timeout=5.0) or {}
++        except (CDPError, TimeoutError):
++            return False
++        return not state.get("undelivered")
++
++    @staticmethod
++    async def _require_ready_to_send(tab: Tab) -> None:
++        if not tab.workspace.connected:
++            if not tab.workspace.moved:
++                message = "the page has no connection to its muse.ai workspace; nothing was sent"
++                raise UpstreamNotConnected(message)
++            log.warning("muse.ai no longer uses the known workspace address; sending without checking the connection")
++        # While connecting, the app may have gone back to the previous thread, whose file would be taken for this one.
++        if not await tab.session.evaluate(dom.FRESH_THREAD):
++            message = "the page left the blank thread; nothing was sent"
++            raise UpstreamNotConnected(message)
++
+     async def _prepare(self, tab: Tab, prompt: str, images: list[InputImage]) -> dict[str, Any]:
+-        await self._new_thread(tab)
+-        base = await self._state(tab)
+-        await self._attach(tab, images)
++        try:
++            base = await self._connected_thread(tab)
++            await self._attach(tab, images)
++            await self._require_ready_to_send(tab)  # attaching takes a while
++        except (UpstreamTimeout, TimeoutError) as exc:
++            message = f"the muse.ai page did not become usable; nothing was sent ({exc})"
++            raise UpstreamNotConnected(message) from exc
+         await self._send(tab, prompt)
+         return base
+ 
++    async def _drop_page(self, tab: Tab) -> None:
++        """Leave the page after a failed request, so a message still waiting in it is never sent later.
++        The tab stays: closing an account's last tab would throw away its newest cookies."""
++        self._forget(tab)
++        tab.workspace.reset()
++        try:
++            await tab.session.send("Page.navigate", {"url": "about:blank"}, timeout=10.0)
++        except Exception:  # noqa: BLE001 - must never replace the error of the request itself
++            tab.stale = True
++
+     async def _deny_approvals(self, tab: Tab) -> None:
+         denied: list[Any] = await tab.session.evaluate(dom.DENY_APPROVALS) or []
+         for what in denied:
+@@ -1142,6 +1215,9 @@ class BrowserDriver(MuseDriver):
+             ctx["text_done_at"] = time.monotonic()
+         if time.monotonic() - ctx["text_done_at"] < ctx["grace"]:
+             return "continue", None
++        if _ACCOUNT_CANNOT.search(text):
++            message = f"this account cannot make the {kind}: {text[:200]}"
++            raise UpstreamQuotaError(message)
+         action, payload = await self._text_only_action(
+             tab, kind, text, ctx["grace"], denied=ctx["denied"], asked=ctx["asked"])
+         if action == "ask":
+@@ -1173,11 +1249,56 @@ class BrowserDriver(MuseDriver):
+                 return True
+         return False
+ 
++    # Uploads and a waking workspace can hold a message back for a while; this long means it is stuck.
++    _UNDELIVERED_AFTER = 60.0
++
++    def _check_delivery(self, tab: Tab, st: dict[str, Any], ctx: dict[str, Any]) -> None:
++        """Raise once the page has shown the request itself as undelivered for too long.
++        The stop button says nothing here: the page shows it from the moment of sending."""
++        if ctx["asked"] or not st.get("undelivered") or st.get("agentCount", 0) > ctx["base_count"]:
++            ctx["undelivered_at"] = None
++            return
++        now = time.monotonic()
++        if ctx["undelivered_at"] is None:
++            ctx["undelivered_at"] = now
++        elif now - ctx["undelivered_at"] >= self._UNDELIVERED_AFTER:
++            log.warning("message on %s was not confirmed as delivered", tab.account_id)
++            message = "muse.ai did not confirm that it received the request; it may still have"
++            raise UpstreamNotDelivered(message)
++
++    _TILE_RETRY_S = 10.0
++
++    async def _open_video_tile(self, tab: Tab, new_atts: list[Any],
++                               ctx: dict[str, Any]) -> dict[str, Any] | None:
++        """Open a finished video's poster tile; the viewer's <video> is the attachment."""
++        idx = next((i for i, a in enumerate(new_atts)
++                    if isinstance(a, dict) and cast(dict[str, Any], a).get("tile")), None)
++        if idx is None or time.monotonic() - ctx.get("tile_tried", -1e9) < self._TILE_RETRY_S:
++            return None
++        ctx["tile_tried"] = time.monotonic()
++        res = await tab.session.evaluate(dom.open_video_tile(ctx["base_atts"] + idx),
++                                         await_promise=True, timeout=30) or {}
++        if not res.get("ok"):
++            log.info("video tile not playable yet: %s", res.get("err"))
++            return None
++        return {"tid": new_atts[idx].get("tid", ""), "kind": "video", "src": res["src"],
++                "w": res.get("w") or 0, "h": res.get("h") or 0, "viewer": True}
++
++    async def _full_size_image(self, tab: Tab, att: dict[str, Any]) -> dict[str, Any]:
++        """The image as the viewer shows it; the chat's small copy when the viewer does not open."""
++        res = await tab.session.evaluate(dom.open_image(att["src"]), await_promise=True, timeout=30) or {}
++        if not res.get("ok"):
++            log.warning("only the small copy of the image is available: %s", res.get("err"))
++            return {**att, "viewer": True}  # closes the viewer if it did open
++        return {**att, "src": res["src"], "w": res["w"], "h": res["h"], "viewer": True}
++
+     async def _step_media(self, tab: Tab, st: dict[str, Any], kind: str,
+                           ctx: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+         """Advance one media-wait iteration; returns (action, payload)."""
+         new_atts = st.get("attachments", [])[ctx["base_atts"]:]
+         fresh = self._fresh_attachment(new_atts, kind)
++        if fresh is None and kind == "video":
++            fresh = await self._open_video_tile(tab, new_atts, ctx)
+         if fresh is not None:
+             return "fresh", fresh
+         ctx["busy"] = bool(st.get("generating")) or self._has_pending_attachment(new_atts, kind)
+@@ -1203,6 +1324,7 @@ class BrowserDriver(MuseDriver):
+             "asked": False,
+             "text_done_at": None,
+             "busy": False,
++            "undelivered_at": None,
+         }
+         started = time.monotonic()
+         while True:
+@@ -1219,6 +1341,7 @@ class BrowserDriver(MuseDriver):
+                 continue
+             if on_progress:
+                 on_progress(min(95, int(elapsed / timeout * 100)))
++            self._check_delivery(tab, st, ctx)
+             outcome, payload = await self._step_media(tab, st, kind, ctx)
+             if outcome in ("fresh", "link"):
+                 return payload  # type: ignore[return-value]  # payload non-None for these outcomes
+@@ -1257,6 +1380,8 @@ class BrowserDriver(MuseDriver):
+     async def _download(self, tab: Tab, att: dict[str, Any], kind: str) -> MediaResult:
+         res: dict[str, Any] = await tab.session.evaluate(dom.fetch_as_base64(att["src"]),
+                                                          await_promise=True, timeout=300)
++        if att.get("viewer"):
++            await tab.session.evaluate(dom.CLOSE_VIEWER)
+         if not (res or {}).get("ok"):
+             message = f"failed to download generated {kind}: {(res or {}).get('err')}"
+             raise UpstreamError(message)
+@@ -1272,27 +1397,42 @@ class BrowserDriver(MuseDriver):
+         # Media always starts a fresh thread, so keep tabs holding a chat (or a warm
+         # thread) for chats.
+         tab = await self._checkout(account, prefer=lambda t: not t.has_state and not t.warm)
++        done = False
+         try:
+             base = await self._prepare(tab, prompt, images)
+             att = await self._wait_media(
+                 tab, base, kind, timeout, on_progress=on_progress, cancel=cancel,
+             )
+-            return await self._download(tab, att, kind)
++            if kind == "image":
++                att = await self._full_size_image(tab, att)
++            result = await self._download(tab, att, kind)
++            done = True
++            return result
+         except CDPError as exc:
+             await self._close_tab(tab)
+             message = f"browser error: {exc}"
+             raise UpstreamError(message) from exc
+         finally:
+-            await self._checkin(tab)
++            try:
++                if not done and not tab.closed:
++                    await asyncio.shield(self._drop_page(tab))
++            finally:
++                await self._checkin(tab)
+ 
+     async def generate_image(self, account: Account, req: ImageRequest) -> list[MediaResult]:
+         prompt = self._media_prompt(req.prompt, "image", req.size)
+         results: list[MediaResult] = []
+         for _ in range(max(1, req.n)):
+-            r = await self._generate(
+-                account, prompt, req.reference_images, "image", req.timeout,
+-                on_progress=req.on_progress, cancel=req.cancel,
+-            )
++            try:
++                r = await self._generate(
++                    account, prompt, req.reference_images, "image", req.timeout,
++                    on_progress=req.on_progress, cancel=req.cancel,
++                )
++            except (UpstreamAuthError, UpstreamNotConnected) as exc:
++                if not results:
++                    raise
++                message = f"only {len(results)} of {req.n} images were made: {exc}"  # not a case for another account
++                raise UpstreamError(message) from exc
+             r.revised_prompt = req.prompt
+             results.append(r)
+         return results
+diff --git a/src/muse2api/drivers/browser/workspace.py b/src/muse2api/drivers/browser/workspace.py
+new file mode 100644
+index 0000000..c25489a
+--- /dev/null
++++ b/src/muse2api/drivers/browser/workspace.py
+@@ -0,0 +1,85 @@
++"""Whether a muse.ai page still has its line to the account's cloud workspace.
++
++The page sends every message over a WebSocket to the workspace. When that socket is gone the page looks the same and still takes
++a prompt; the message just stays in the page. Only the browser's network events tell the difference.
++"""
++
++from __future__ import annotations
++
++import time
++from collections.abc import Callable
++from dataclasses import dataclass
++from typing import Any
++from urllib.parse import urlsplit
++
++from .cdp import CDPSession
++
++WORKSPACE_DOMAIN = ".metaaivm.com"
++# A page opens two sockets: the first stays the main one and hears a heartbeat about every 15-25s, the second goes quiet.
++SILENT_AFTER = 90.0
++SETTLED_AFTER = 3.0
++
++
++@dataclass
++class _Socket:
++    workspace: bool
++    up_at: float | None = None
++    heard_at: float = 0.0
++
++
++class Workspace:
++    """The workspace sockets of one page, kept from its CDP network events."""
++
++    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
++        self._clock = clock
++        self._sockets: dict[str, _Socket] = {}
++        self._lost_at = float("-inf")
++
++    def watch(self, session: CDPSession) -> None:
++        """Call before ``Network.enable``, so no socket is missed."""
++        session.on("Page.frameNavigated", self._navigated)
++        session.on("Network.webSocketCreated", self._created)
++        session.on("Network.webSocketHandshakeResponseReceived", self._up)
++        session.on("Network.webSocketFrameReceived", self._heard)
++        session.on("Network.webSocketClosed", self._closed)
++
++    def reset(self) -> None:
++        self._sockets.clear()
++        self._lost_at = float("-inf")
++
++    @property
++    def connected(self) -> bool:
++        """A workspace socket is open, past its first seconds, and still hears from the other side. After a socket was
++        lost only a newer one counts: the quiet second socket stays open when the main one is gone."""
++        now = self._clock()
++        return any(s.workspace and s.up_at is not None and s.up_at >= self._lost_at and now - s.up_at >= SETTLED_AFTER
++                   and now - s.heard_at < SILENT_AFTER for s in self._sockets.values())
++
++    @property
++    def moved(self) -> bool:
++        """The page talks to some other host and never tried the known one: muse.ai changed the address."""
++        return (any(s.up_at is not None for s in self._sockets.values())
++                and not any(s.workspace for s in self._sockets.values()))
++
++    # Events for sockets that were not seen opening belong to a page that is gone.
++    def _navigated(self, p: dict[str, Any]) -> None:
++        if not (p.get("frame") or {}).get("parentId"):
++            self.reset()
++
++    def _created(self, p: dict[str, Any]) -> None:
++        host = urlsplit(str(p.get("url") or "")).hostname or ""
++        self._sockets[p["requestId"]] = _Socket(workspace=host.endswith(WORKSPACE_DOMAIN))
++
++    def _up(self, p: dict[str, Any]) -> None:
++        if (s := self._sockets.get(p["requestId"])) and (p.get("response") or {}).get("status") == 101:
++            s.up_at = s.heard_at = self._clock()
++
++    def _heard(self, p: dict[str, Any]) -> None:
++        if s := self._sockets.get(p["requestId"]):
++            s.heard_at = self._clock()
++
++    def _closed(self, p: dict[str, Any]) -> None:
++        if s := self._sockets.get(p["requestId"]):
++            s.up_at = None  # kept: `moved` must know that the workspace was tried
++            if s.workspace:
++                self._lost_at = self._clock()
+diff --git a/src/muse2api/errors.py b/src/muse2api/errors.py
+index dd7908d..a71e039 100644
+--- a/src/muse2api/errors.py
++++ b/src/muse2api/errors.py
+@@ -82,6 +82,21 @@ class UpstreamTimeout(UpstreamError):
+     code = "upstream_timeout"
+ 
+ 
++class UpstreamNotConnected(UpstreamError):
++    """The page has no line to its workspace. Raised before anything was sent, so another account may take the request."""
++
++    status_code = 503
++    code = "upstream_not_connected"
++
++
++class UpstreamNotDelivered(UpstreamError):
++    """Sent, but the page never got a confirmation. Upstream may still have received it, so it is never sent again."""
++
++    status_code = 504
++    code = "upstream_not_delivered"
++    retryable = False
++
++
+ class UpstreamRefused(UpstreamError):
+     """Upstream answered but did not produce what was asked (e.g. text instead of an image)."""
+ 
+diff --git a/src/muse2api/services/gateway.py b/src/muse2api/services/gateway.py
+index 5271fc9..09af9ff 100644
+--- a/src/muse2api/services/gateway.py
++++ b/src/muse2api/services/gateway.py
+@@ -2,6 +2,8 @@
+ 
+ from __future__ import annotations
+ 
++import asyncio
++import time
+ import logging
+ import types
+ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+@@ -12,7 +14,7 @@ from typing import Any, TypeVar, cast
+ from ..accounts.model import Account
+ from ..accounts.pool import AccountPool, Lease
+ from ..drivers.base import ChatRequest, ImageRequest, MediaResult, MuseDriver, VideoRequest
+-from ..errors import UpstreamError
++from ..errors import NoAccountAvailable, UpstreamAuthError, UpstreamError, UpstreamNotConnected, UpstreamQuotaError
+ from .request_log import note_account
+ 
+ log = logging.getLogger(__name__)
+@@ -68,11 +70,44 @@ def _asynccontextmanager(
+     return helper
+ 
+ 
++MAX_NOT_CONNECTED = 3  # accounts tried per request; each one can take most of a minute
++QUOTA_MAX_AGE = 600
++QUOTA_READ_DELAYS = (15.0, 45.0)  # the usage page often shows nothing right after a clip
++
++
+ class Gateway:
+     def __init__(self, pool: AccountPool, driver: MuseDriver, *, max_failover: int = 2) -> None:
+         self.pool = pool
+         self.driver = driver
+         self.max_failover = max_failover
++        self._background: set[asyncio.Task[None]] = set()
++
++    def _refresh_quota_later(self, account: Account) -> None:
++        task = asyncio.create_task(self._refresh_quota(account))
++        self._background.add(task)
++        task.add_done_callback(self._background.discard)
++
++    async def _refresh_quota(self, account: Account) -> None:
++        """Keep the quota that the pool chooses by close to the truth. Never disturbs a request."""
++        old = account.meta.get("quota")
++        if isinstance(old, dict) and time.time() - float(old.get("checked_at") or 0) < QUOTA_MAX_AGE:
++            return
++        for delay in QUOTA_READ_DELAYS:
++            await asyncio.sleep(delay)
++            try:
++                if forget := getattr(self.driver, "forget_quota", None):
++                    forget(account.id)
++                snapshot = await self.driver.quota(account)
++            except Exception as exc:  # noqa: BLE001 - only a reading; the next clip tries again
++                log.info("quota of %s not read: %s", account.id, exc)
++                return
++            if snapshot.get("weekly_used_pct") is None:
++                log.info("quota of %s is not shown: %s", account.id, snapshot.get("error"))
++                continue
++            if self.pool.get(account.id) is account:
++                account.meta["quota"] = {"checked_at": time.time(), **snapshot}
++                await self.pool.upsert(account)
++            return
+ 
+     @_asynccontextmanager
+     async def _lease(self, exclude: list[str], hint: str | None,
+@@ -89,7 +124,9 @@ class Gateway:
+                       kind: str | None = None) -> bool:
+         # With no other account to switch to, a retry would only replace the real
+         # error with "no usable account in pool".
+-        return (exc.retryable and attempt < self.max_failover
++        # Only a quota refusal, a signed-out account or a page that never sent the request proves nothing was made;
++        # after any other error the first account may still deliver, and a retry would pay for it twice.
++        return (isinstance(exc, (UpstreamQuotaError, UpstreamAuthError, UpstreamNotConnected)) and attempt < self.max_failover
+                 and self.pool.has_alternative(tried, kind))
+ 
+     async def chat_stream(self, req: ChatRequest) -> AsyncIterator[str]:
+@@ -119,21 +156,42 @@ class Gateway:
+     async def _run(self, fn: Callable[[Account], Awaitable[T]], hint: str | None = None,
+                    kind: str | None = None) -> T:
+         tried: list[str] = []
++        refused: UpstreamError | None = None
++        not_connected = 0
+         for attempt in range(self.max_failover + 1):
+-            async with self._lease(tried, hint, kind) as lease:
+-                try:
+-                    return await fn(lease.account)
+-                except UpstreamError as exc:
+-                    lease.fail(exc)
+-                    tried.append(lease.account.id)
+-                    if not self._should_retry(exc, attempt, tried, kind):
+-                        raise
+-                    log.warning("call failed on %s (%s), failing over", lease.account.id, exc)
++            try:
++                async with self._lease(tried, hint, kind) as lease:
++                    try:
++                        return await fn(lease.account)
++                    except UpstreamError as exc:
++                        lease.fail(exc)
++                        tried.append(lease.account.id)
++                        not_connected += isinstance(exc, UpstreamNotConnected)
++                        if not_connected >= MAX_NOT_CONNECTED or not self._should_retry(exc, attempt, tried, kind):
++                            raise
++                        log.warning("call failed on %s (%s), failing over", lease.account.id, exc)
++                        refused = exc
++            except NoAccountAvailable:
++                if refused is None:
++                    raise
++                raise refused from None  # the real reason, not "no account left"
+         message = "unreachable"
+         raise AssertionError(message)
+ 
+     async def generate_image(self, req: ImageRequest) -> list[MediaResult]:
+-        return await self._run(lambda acc: self.driver.generate_image(acc, req))
++        return await self._run_media("image", lambda acc: self.driver.generate_image(acc, req))
+ 
+     async def generate_video(self, req: VideoRequest) -> MediaResult:
+-        return await self._run(lambda acc: self.driver.generate_video(acc, req), kind="video")
++        return await self._run_media("video", lambda acc: self.driver.generate_video(acc, req))
++
++    async def _run_media(self, kind: str, fn: Callable[[Account], Awaitable[T]]) -> T:
++        used: list[Account] = []
++
++        async def make(acc: Account) -> T:
++            used[:] = [acc]
++            return await fn(acc)
++
++        result = await self._run(make, kind=kind)
++        if used and used[0] is not _ANONYMOUS:
++            self._refresh_quota_later(used[0])
++        return result
+diff --git a/src/muse2api/upstream/muse.py b/src/muse2api/upstream/muse.py
+index 830e335..199e65b 100644
+--- a/src/muse2api/upstream/muse.py
++++ b/src/muse2api/upstream/muse.py
+@@ -167,9 +167,11 @@ async def _wake_vm(
+     except httpx.HTTPError as exc:
+         meta["vm_wake_http"] = type(exc).__name__
+     meta["vm_state_after"] = await _confirm_running(client, jar, expires, timing)
+-    # None when no poll answered: unknown is not evidence the VM is down.
+-    meta["vm_wake_ok"] = (None if meta["vm_state_after"] is None
+-                          else meta["vm_state_after"] == "RUNNING")
++    # None when no poll answered or muse.ai reports UNKNOWN: unknown is not evidence
++    # the VM is down (videos run fine while it reports UNKNOWN).
++    state = meta["vm_state_after"]
++    meta["vm_wake_ok"] = (None if state is None or str(state).upper() == "UNKNOWN"
++                          else state == "RUNNING")
+     return meta
+ 
+ 
+diff --git a/tests/test_browser_tabs.py b/tests/test_browser_tabs.py
+index 25c4cc2..179e035 100644
+--- a/tests/test_browser_tabs.py
++++ b/tests/test_browser_tabs.py
+@@ -16,6 +16,9 @@ from muse2api.drivers.browser.driver import BrowserDriver, _Tab
+ class _FakeSession:
+     closed = False
+ 
++    async def send(self, method, params=None, **_):
++        return {}
++
+     async def close(self) -> None:
+         self.closed = True
+ 
+diff --git a/tests/test_fair_pool.py b/tests/test_fair_pool.py
+new file mode 100644
+index 0000000..a66cb26
+--- /dev/null
++++ b/tests/test_fair_pool.py
+@@ -0,0 +1,186 @@
++"""Which account the pool lends: turns, quota left, recent failures, rest."""
++from __future__ import annotations
++
++import asyncio
++import time
++from collections import Counter
++from pathlib import Path
++
++import pytest
++
++from muse2api.accounts import Account, AccountPool, JsonAccountStore
++from muse2api.accounts.pool import note_result, quota_used
++from muse2api.drivers.base import VideoRequest
++from muse2api.drivers.mock import MockDriver
++from muse2api.errors import NoAccountAvailable, UpstreamAuthError, UpstreamError, UpstreamQuotaError, UpstreamRefused, UpstreamTimeout
++from muse2api.services.gateway import Gateway
++
++
++def acc(name: str, pct: float = 0.0) -> Account:
++    return Account(id=name, cookies={"hatch_sess": "x"},
++                   meta={"quota": {"weekly_used_pct": pct, "checked_at": time.time(), "resets_at": None}})
++
++
++async def pool_of(tmp_path: Path, *accounts: Account) -> AccountPool:
++    pool = AccountPool(JsonAccountStore(tmp_path / "a.json"), strategy="fair", max_concurrency=1, acquire_timeout=0.2)
++    for a in accounts:
++        await pool.upsert(a)
++    return pool
++
++
++async def lend(pool: AccountPool, times: int) -> list[str]:
++    out = []
++    for _ in range(times):
++        a = await pool.acquire(kind="video")
++        out.append(a.id)
++        await pool.release(a)
++    return out
++
++
++async def test_equal_accounts_share_equally_and_never_twice_in_a_row(tmp_path: Path):
++    seen = await lend(await pool_of(tmp_path, *(acc(f"a{i}") for i in range(6))), 60)
++    assert set(Counter(seen).values()) == {10}
++    assert all(x != y for x, y in zip(seen, seen[1:]))
++
++
++async def test_a_nearly_used_account_works_less_but_still_works(tmp_path: Path):
++    pcts = {"a": 32, "b": 0, "c": 34, "d": 26, "e": 87, "f": 34}
++    seen = await lend(await pool_of(tmp_path, *(acc(k, v) for k, v in pcts.items())), 120)
++    n = Counter(seen)
++    assert n["b"] == max(n.values()) and n["e"] == min(n.values())
++    assert n["b"] <= 2 * n["e"]
++    assert all(x != y for x, y in zip(seen, seen[1:]))
++
++
++async def test_an_account_that_joins_late_gets_no_burst(tmp_path: Path):
++    pool = await pool_of(tmp_path, acc("a"), acc("b"), acc("c"))
++    await lend(pool, 30)
++    await pool.upsert(acc("new"))
++    assert Counter(await lend(pool, 12))["new"] <= 4
++
++
++async def test_three_failures_in_a_row_rest_an_account(tmp_path: Path):
++    a, b = acc("a"), acc("b", 90)
++    pool = await pool_of(tmp_path, a, b)
++    for _ in range(3):
++        note_result(a, UpstreamTimeout("slow"))
++    first = a.meta["rest_until"]
++    assert first > time.time() + 1700
++    assert set(await lend(pool, 4)) == {"b"}
++    only = await pool.acquire(exclude=("b",), kind="video")  # nobody else left: the order is still served
++    assert only.id == "a"
++    await pool.release(only, UpstreamError("again"))
++    assert a.meta["rest_until"] > first + 1700
++    note_result(a, None)
++    assert "rest_until" not in a.meta
++
++
++async def test_the_video_limit_rests_an_account_at_once_and_longer_each_time(tmp_path: Path):
++    a, b = acc("a", 0), acc("b", 90)
++    pool = await pool_of(tmp_path, a, b)
++    for hours in (6, 12, 24, 24):
++        note_result(a, UpstreamQuotaError("video limit reached"), "video")
++        assert abs(a.meta["limits"]["video"]["until"] - time.time() - hours * 3600) < 5
++    assert set(await lend(pool, 4)) == {"b"}
++    note_result(a, None, "video")
++    assert a.meta["limits"] == {}
++
++
++async def test_an_account_out_of_videos_still_makes_images(tmp_path: Path):
++    a = acc("a")
++    pool = await pool_of(tmp_path, a)
++    held = await pool.acquire(kind="video")
++    await pool.release(held, UpstreamQuotaError("video limit reached"), "video")
++    with pytest.raises(NoAccountAvailable):  # said so a moment ago: no use asking again yet
++        await pool.acquire(kind="video")
++    image = await pool.acquire(kind="image")
++    await pool.release(image, None, "image")
++    assert a.meta["limits"]["video"]["until"] > time.time()  # an image proves nothing about videos
++    a.meta["limits"]["video"]["at"] -= 3700
++    assert (await pool.acquire(kind="video")).id == "a"  # nobody else left: asked again
++
++
++async def test_a_busy_healthy_account_is_waited_for(tmp_path: Path):
++    a, b = acc("a"), acc("b", 100)
++    pool = await pool_of(tmp_path, a, b)
++    held = await pool.acquire()
++    waiter = asyncio.create_task(pool.acquire())
++    await asyncio.sleep(0.05)
++    assert not waiter.done()
++    await pool.release(held)
++    assert (await waiter).id == "a"
++
++
++async def test_a_resting_account_helps_when_the_healthy_ones_are_busy(tmp_path: Path):
++    a, b, c = acc("a"), acc("b"), acc("c", 100)
++    pool = await pool_of(tmp_path, a, b, c)
++    for _ in range(3):
++        note_result(b, UpstreamTimeout("slow"))
++    assert set(await lend(pool, 3)) == {"a"}  # a free healthy account goes first
++    held = await pool.acquire(kind="video")
++    assert pool.capacity("video") == 1
++    with pytest.raises(NoAccountAvailable):  # it failed a moment ago
++        await pool.acquire(kind="video")
++    b.meta["results"][-1][0] -= 700
++    assert pool.capacity("video") == 2
++    assert (await pool.acquire(kind="video")).id == "b"
++    with pytest.raises(NoAccountAvailable):  # c has no quota left
++        await pool.acquire(kind="video")
++    await pool.release(held)
++
++
++async def test_an_account_out_of_videos_counts_only_for_images(tmp_path: Path):
++    a, b = acc("a"), acc("b")
++    pool = await pool_of(tmp_path, a, b)
++    note_result(a, UpstreamQuotaError("video limit reached"), "video")
++    b.enabled = False
++    assert (pool.capacity("video"), pool.capacity("image")) == (0, 1)
++    b.enabled = True
++    assert (pool.capacity("video"), pool.capacity("image")) == (1, 2)
++
++
++async def test_a_signed_out_account_passes_the_order_on(tmp_path: Path):
++    class SignedOut(MockDriver):
++        async def generate_video(self, account: Account, req: VideoRequest):
++            if account.id == "a":
++                raise UpstreamAuthError("cookies are no longer valid")
++            return await super().generate_video(account, req)
++
++    a, b = acc("a"), acc("b", 90)
++    gateway = Gateway(await pool_of(tmp_path, a, b), SignedOut())
++    await gateway.generate_video(VideoRequest(prompt="x", model="m"))
++    assert (a.status, b.success_count) == ("invalid", 1)
++
++
++def test_a_refused_request_does_not_count_against_the_account():
++    a = Account(id="a")
++    for _ in range(5):
++        note_result(a, UpstreamRefused("text instead of a clip"))
++    assert a.meta == {}
++
++
++def test_used_up_quota_counts_until_the_new_week():
++    a, now = acc("a", 100), time.time()
++    a.meta["quota"]["resets_at"] = time.strftime("%b %d", time.localtime(now + 86400))
++    assert quota_used(a, now) == 100
++    assert quota_used(a, now + 3 * 86400) == 0
++
++
++class _QuotaDriver(MockDriver):
++    asked = 0
++
++    async def quota(self, account: Account) -> dict:
++        self.asked += 1
++        if self.asked == 1:  # what muse.ai does right after a clip
++            return {"weekly_used_pct": None, "error": "nothing shown"}
++        return {"weekly_used_pct": 41.0, "resets_at": "Dec 29"}
++
++
++async def test_quota_is_read_again_after_a_clip(tmp_path: Path, monkeypatch):
++    monkeypatch.setattr("muse2api.services.gateway.QUOTA_READ_DELAYS", (0, 0))
++    a = Account(id="a", cookies={"hatch_sess": "x"})
++    gateway = Gateway(await pool_of(tmp_path, a), _QuotaDriver())
++    await gateway.generate_video(VideoRequest(prompt="x", model="m"))
++    await asyncio.gather(*gateway._background)
++    assert a.meta["quota"]["weekly_used_pct"] == 41.0
++    assert not gateway._background
+diff --git a/tests/test_viewer.py b/tests/test_viewer.py
+new file mode 100644
+index 0000000..7729a17
+--- /dev/null
++++ b/tests/test_viewer.py
+@@ -0,0 +1,28 @@
++"""The finished file is taken from the viewer, never from something else on the page."""
++from __future__ import annotations
++
++from typing import Any
++
++from muse2api.drivers.browser import dom
++from muse2api.drivers.browser.driver import BrowserDriver
++
++
++def test_only_media_inside_the_viewer_counts():
++    assert """'[role="dialog"] video'""" in dom.open_video_tile(0)
++    assert """'[role="dialog"] img'""" in dom.open_image("blob:x")
++
++
++class _Tab:
++    def __init__(self, reply: dict[str, Any]) -> None:
++        self.session, self.reply = self, reply
++
++    async def evaluate(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
++        return self.reply
++
++
++async def test_the_full_size_image_replaces_the_small_copy():
++    small = {"src": "blob:small", "w": 498, "h": 885}
++    big = await BrowserDriver._full_size_image(None, _Tab({"ok": True, "src": "blob:big", "w": 1152, "h": 2048}), small)
++    assert (big["src"], big["w"], big["viewer"]) == ("blob:big", 1152, True)
++    kept = await BrowserDriver._full_size_image(None, _Tab({"ok": False, "err": "x"}), small)
++    assert (kept["src"], kept["viewer"]) == ("blob:small", True)
+diff --git a/tests/test_workspace_connection.py b/tests/test_workspace_connection.py
+new file mode 100644
+index 0000000..af31a02
+--- /dev/null
++++ b/tests/test_workspace_connection.py
+@@ -0,0 +1,380 @@
++"""Media requests are only sent on a page that can deliver them, and never twice."""
++from __future__ import annotations
++
++import asyncio
++from pathlib import Path
++
++import pytest
++
++import muse2api.drivers.browser.driver as mod
++from muse2api.accounts import Account, AccountPool, JsonAccountStore
++from muse2api.config import Settings
++from muse2api.drivers.base import VideoRequest
++from muse2api.drivers.browser import dom
++from muse2api.drivers.browser.driver import BrowserDriver, Tab
++from muse2api.drivers.browser.workspace import SETTLED_AFTER, SILENT_AFTER, Workspace
++from muse2api.drivers.mock import MockDriver
++from muse2api.errors import UpstreamAuthError, UpstreamError, UpstreamNotConnected, UpstreamNotDelivered, UpstreamTimeout
++from muse2api.services.gateway import MAX_NOT_CONNECTED, Gateway
++
++WS = "wss://hatch.metaaivm.com/v1/noise"
++ACC = Account(id="a0", cookies={"hatch_sess": "x"})
++QUIET = {"agentCount": 0, "lastText": "", "generating": False, "attachments": [], "undelivered": 0}
++STUCK = {**QUIET, "undelivered": 1, "generating": True}  # as seen on the real page: the stop button is there too
++VIDEO = {"tid": "v", "kind": "video", "src": "blob:x"}
++
++
++class Clock:
++    """Stands in for ``time.monotonic``; every sleep of the driver moves it."""
++
++    def __init__(self) -> None:
++        self.now = 1000.0
++
++    def __call__(self) -> float:
++        return self.now
++
++
++# ---- the sockets of one page
++
++class Page:
++    """A muse.ai page: knows whether loading it brings the workspace back."""
++
++    closed = False
++
++    def __init__(self, clock: Clock, *, heals: bool = True, ready: bool = True, url: str = WS, state: dict | None = None) -> None:
++        self.clock, self.heals, self.ready, self.url = clock, heals, ready, url
++        self.state = state or dict(QUIET)
++        self.listeners: dict = {}
++        self.router = self.blank = True
++        self.visited: list[str] = []
++        self.ids = 0
++
++    def on(self, method, cb):
++        self.listeners.setdefault(method, []).append(cb)
++
++    def emit(self, method, **params):
++        for cb in self.listeners.get(method, []):
++            cb(params)
++
++    def open(self, url=WS, status=101) -> str:
++        self.ids += 1
++        rid = str(self.ids)
++        self.emit("Network.webSocketCreated", requestId=rid, url=url)
++        if status == 101:
++            self.emit("Network.webSocketHandshakeResponseReceived", requestId=rid, response={"status": 101})
++        else:
++            self.emit("Network.webSocketClosed", requestId=rid)
++        return rid
++
++    async def send(self, method, params=None, **_):
++        if method == "Page.navigate":
++            self.visited.append(params["url"])
++            self.state = {**self.state, "undelivered": 0}
++            self.emit("Page.frameNavigated", frame={"id": "f"})
++            if params["url"] != "about:blank" and self.url:
++                self.open(self.url, 101 if self.heals else 502)
++        return {}
++
++    async def evaluate(self, expr, **_):
++        if expr == dom.CHAT_STATE:
++            return self.state
++        if expr == dom.PAGE_STATE:
++            return {"ready": self.ready, "path": "/thread/new", "head": ""}
++        return self.router if expr == dom.SOFT_NEW_THREAD else self.blank
++
++    async def close(self):
++        self.closed = True
++
++
++@pytest.fixture
++def clock(monkeypatch) -> Clock:
++    c, real = Clock(), asyncio.sleep
++
++    async def sleep(s):
++        c.now += s
++        await real(0)
++
++    monkeypatch.setattr(mod.asyncio, "sleep", sleep)
++    monkeypatch.setattr(mod.time, "monotonic", c)
++    return c
++
++
++@pytest.fixture
++def driver(tmp_path, clock, monkeypatch) -> BrowserDriver:
++    drv = BrowserDriver(Settings(_env_file=None, data_dir=tmp_path))  # type: ignore[call-arg]
++    drv.sent = []  # type: ignore[attr-defined]
++
++    async def send(tab, prompt):
++        drv.sent.append((clock.now, prompt))  # type: ignore[attr-defined]
++
++    monkeypatch.setattr(drv, "_send", send)
++    return drv
++
++
++def tab_on(page: Page, clock: Clock) -> Tab:
++    ws = Workspace(clock)
++    ws.watch(page)  # type: ignore[arg-type]
++    return Tab("a0", "ctx", "t", page, workspace=ws)  # type: ignore[arg-type]
++
++
++def test_the_quiet_second_socket_does_not_make_the_page_look_dead(clock):
++    page = Page(clock)
++    ws = tab_on(page, clock).workspace
++    main = page.open()
++    page.open()
++    for _ in range(20):  # only the first one hears the heartbeat
++        clock.now += 25
++        page.emit("Network.webSocketFrameReceived", requestId=main)
++    assert ws.connected
++    page.emit("Network.webSocketClosed", requestId=main)
++    assert not ws.connected
++
++
++def test_connected_needs_a_settled_socket_that_still_hears(clock):
++    page = Page(clock)
++    ws = tab_on(page, clock).workspace
++    page.open(status=502)
++    assert not ws.connected
++    page.open()
++    assert not ws.connected
++    clock.now += SETTLED_AFTER
++    assert ws.connected
++    clock.now += SILENT_AFTER
++    assert not ws.connected
++
++
++def test_the_open_second_socket_does_not_hide_that_the_main_one_was_lost(clock):
++    page = Page(clock)
++    ws = tab_on(page, clock).workspace
++    main = page.open()
++    page.open()
++    clock.now += 10
++    assert ws.connected
++    page.emit("Network.webSocketClosed", requestId=main)
++    assert not ws.connected
++    clock.now += 5
++    page.open()  # the page reconnects by itself
++    clock.now += SETTLED_AFTER
++    assert ws.connected
++
++
++def test_a_new_page_starts_without_the_old_sockets(clock):
++    page = Page(clock)
++    ws = tab_on(page, clock).workspace
++    old = page.open()
++    clock.now += 5
++    page.emit("Page.frameNavigated", frame={"id": "child", "parentId": "f"})
++    assert ws.connected
++    page.emit("Page.frameNavigated", frame={"id": "f"})
++    page.emit("Network.webSocketFrameReceived", requestId=old)
++    assert not ws.connected
++
++
++# ---- before sending
++
++async def test_a_connected_page_is_not_reloaded(driver, clock):
++    page = Page(clock)
++    tab = tab_on(page, clock)
++    page.open()
++    clock.now += 10
++    before = clock.now
++    await driver._prepare(tab, "p", [])
++    assert page.visited == [] and [p for _, p in driver.sent] == ["p"]
++    assert clock.now - before <= 0.25  # only the router's own wait
++
++
++async def test_a_cut_page_is_reloaded_and_then_sent(driver, clock):
++    page = Page(clock)
++    tab = tab_on(page, clock)
++    page.emit("Network.webSocketClosed", requestId=page.open())
++    await driver._prepare(tab, "p", [])
++    assert len(page.visited) == 1 and len(driver.sent) == 1
++
++
++async def test_a_healthy_page_without_a_router_is_loaded_and_waited_for(driver, clock):
++    page = Page(clock)
++    page.router = False
++    tab = tab_on(page, clock)
++    page.open()
++    clock.now += 10
++    await driver._prepare(tab, "p", [])
++    assert len(page.visited) == 1 and len(driver.sent) == 1
++
++
++async def test_nothing_is_sent_into_an_earlier_thread(driver, clock):
++    page = Page(clock)
++    page.blank = False
++    with pytest.raises(UpstreamNotConnected):
++        await driver._prepare(tab_on(page, clock), "p", [])
++    assert driver.sent == []
++
++
++async def test_the_last_reply_does_not_count_against_the_next_request(driver, clock):
++    page = Page(clock, state={**QUIET, "agentCount": 1, "lastText": "you reached your usage limit", "tail": "usage limit"})
++    tab = tab_on(page, clock)
++    page.open()
++    clock.now += 10
++    assert await driver._can_deliver(tab)
++
++
++async def test_images_already_made_are_not_made_again_elsewhere(driver, monkeypatch):
++    from muse2api.drivers.base import ImageRequest, MediaResult
++    made = [MediaResult(data=b"x", mime="image/png", kind="image")]
++
++    async def generate(*a, **k):
++        if made:
++            return made.pop()
++        raise UpstreamNotConnected("x")
++
++    monkeypatch.setattr(driver, "_generate", generate)
++    with pytest.raises(UpstreamError) as e:
++        await driver.generate_image(ACC, ImageRequest(prompt="p", model="muse-image", n=2))
++    assert not isinstance(e.value, UpstreamNotConnected)
++
++
++async def test_a_message_left_by_an_earlier_request_forces_a_reload(driver, clock):
++    page = Page(clock, state=dict(STUCK))
++    tab = tab_on(page, clock)
++    page.open()
++    clock.now += 10
++    base = await driver._prepare(tab, "p", [])
++    assert len(page.visited) == 1 and base["undelivered"] == 0
++
++
++@pytest.mark.parametrize("page_kw", [{"heals": False}, {"ready": False}, {"url": ""}])
++async def test_nothing_is_sent_without_a_connection(driver, clock, page_kw):
++    started = clock.now
++    with pytest.raises(UpstreamNotConnected):
++        await driver._prepare(tab_on(Page(clock, **page_kw), clock), "p", [])
++    assert driver.sent == [] and clock.now - started < 60
++
++
++async def test_a_connection_lost_while_attaching_is_noticed(driver, clock, monkeypatch):
++    page = Page(clock)
++    tab = tab_on(page, clock)
++    rid = page.open()
++    clock.now += 10
++
++    async def attach(tab, images):
++        page.emit("Network.webSocketClosed", requestId=rid)
++
++    monkeypatch.setattr(driver, "_attach", attach)
++    with pytest.raises(UpstreamNotConnected):
++        await driver._prepare(tab, "p", [])
++    assert driver.sent == []
++
++
++async def test_a_changed_workspace_address_does_not_stop_everything(driver, clock):
++    await driver._prepare(tab_on(Page(clock, url="wss://new.example/ws"), clock), "p", [])
++    assert len(driver.sent) == 1
++
++
++async def test_a_signed_out_page_stays_an_auth_error(driver, clock, monkeypatch):
++    async def out(tab, **_):
++        raise UpstreamAuthError("login")
++
++    monkeypatch.setattr(driver, "_new_thread", out)
++    with pytest.raises(UpstreamAuthError):
++        await driver._prepare(tab_on(Page(clock), clock), "p", [])
++
++
++# ---- after sending
++
++async def wait(driver, tab, timeout=900.0):
++    return await driver._wait_media(tab, dict(QUIET), "video", timeout, on_progress=None, cancel=None)
++
++
++async def test_a_stuck_message_fails_after_a_minute(driver, clock):
++    started = clock.now
++    with pytest.raises(UpstreamNotDelivered):
++        await wait(driver, tab_on(Page(clock, state=dict(STUCK)), clock))
++    assert 60 <= clock.now - started < 65
++
++
++async def test_a_slow_delivery_is_not_an_error(driver, clock, monkeypatch):
++    page = Page(clock, state=dict(STUCK))
++    tab, started = tab_on(page, clock), clock.now
++    real = driver._state
++
++    async def state(t):
++        gone = clock.now - started
++        page.state = STUCK if gone < 50 or 55 < gone < 100 else {**QUIET, "attachments": [VIDEO] if gone > 200 else []}
++        return await real(t)
++
++    monkeypatch.setattr(driver, "_state", state)
++    assert await wait(driver, tab) == VIDEO
++
++
++async def test_a_label_does_not_matter_once_muse_answers(driver, clock):
++    with pytest.raises(UpstreamTimeout):
++        await wait(driver, tab_on(Page(clock, state={**STUCK, "agentCount": 1}), clock), timeout=120)
++
++
++@pytest.mark.parametrize("error", [UpstreamNotDelivered("x"), UpstreamTimeout("x"), asyncio.CancelledError()])
++async def test_a_failed_request_leaves_no_message_behind(driver, clock, monkeypatch, error):
++    page = Page(clock)
++    tab = tab_on(page, clock)
++
++    async def checkout(account, prefer=None):
++        tab.busy = True
++        return tab
++
++    async def fail(*a, **k):
++        raise error
++
++    monkeypatch.setattr(driver, "_checkout", checkout)
++    monkeypatch.setattr(driver, "_wait_media", fail)
++    with pytest.raises(type(error)):
++        await driver.generate_video(ACC, VideoRequest(prompt="p", model="muse-video"))
++    assert page.visited[-1] == "about:blank"
++    assert not tab.busy and not tab.closed and not tab.workspace.connected
++
++
++# ---- which account gets it
++
++class Failing(MockDriver):
++    requires_account = True
++
++    def __init__(self, error: Exception, good: str = "") -> None:
++        super().__init__(delay=0)
++        self.error, self.good, self.asked = error, good, []
++
++    async def generate_video(self, account, req):
++        self.asked.append(account.id)
++        if account.id == self.good:
++            return "clip"
++        raise self.error
++
++
++async def pool_of(tmp_path: Path, n: int) -> AccountPool:
++    pool = AccountPool(JsonAccountStore(tmp_path / "a.json"), strategy="fair", acquire_timeout=0.2)
++    for i in range(n):
++        await pool.upsert(Account(id=f"a{i}", cookies={"hatch_sess": "x"}))
++    return pool
++
++
++REQ = VideoRequest(prompt="p", model="muse-video")
++
++
++async def test_an_unsent_request_moves_to_another_account(tmp_path):
++    drv = Failing(UpstreamNotConnected("x"), good="a1")
++    assert await Gateway(await pool_of(tmp_path, 2), drv, max_failover=20).generate_video(REQ) == "clip"
++
++
++async def test_an_outage_is_reported_after_three_accounts_and_punishes_none(tmp_path):
++    pool = await pool_of(tmp_path, 6)
++    drv = Failing(UpstreamNotConnected("x"))
++    for _ in range(6):
++        drv.asked.clear()
++        with pytest.raises(UpstreamNotConnected):
++            await Gateway(pool, drv, max_failover=20).generate_video(REQ)
++        assert len(set(drv.asked)) == len(drv.asked) == MAX_NOT_CONNECTED
++    assert pool.stats()["available"] == 6
++    assert not any(a.meta.get("rest_until") for a in pool.all())
++
++
++async def test_an_unconfirmed_request_is_never_sent_again(tmp_path):
++    drv = Failing(UpstreamNotDelivered("x"))
++    with pytest.raises(UpstreamNotDelivered):
++        await Gateway(await pool_of(tmp_path, 6), drv, max_failover=20).generate_video(REQ)
++    assert len(drv.asked) == 1

@@ -1,0 +1,7 @@
+Pillow
+pytest
+fastapi
+uvicorn
+mcp
+httpx
+numpy

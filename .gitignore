@@ -1,0 +1,13 @@
+.venv/
+.env
+secrets/
+data/
+outputs/
+.preview-data/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.pyo
+*.log
+*.tmp
+/vendor/*/
