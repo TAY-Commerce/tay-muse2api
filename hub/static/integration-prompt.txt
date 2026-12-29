@@ -1,0 +1,32 @@
+Tích hợp Muse Hub vào dự án này. Muse Hub là dịch vụ chạy trên máy, chuyên tạo video và ảnh qua muse.ai.
+
+ĐỊA CHỈ: http://127.0.0.1:27900 (không cần khoá, chỉ dùng được trên máy này)
+
+KẾT NỐI MCP
+1. Nếu chưa có công cụ MCP tên "muse-hub", chạy:
+   claude mcp add --transport http --scope user muse-hub http://127.0.0.1:27900/mcp
+   Hoặc kết nối bất kỳ MCP client nào tới: http://127.0.0.1:27900/mcp
+2. Kiểm tra: GET /health trả "ok": true.
+
+CHIA ĐỀU REQUEST & XẾP HÀNG (QUAN TRỌNG CHO AI)
+- Có thể gửi nhiều lệnh create_video / create_image liên tiếp: Muse Hub tự chia đều mỗi request cho mỗi tài khoản muse.ai đang hoạt động.
+- Nếu số request > số tài khoản đang chạy (ví dụ gửi 5 request khi có 2 tài khoản): các request dư tự động xếp hàng (`status: "queued"`, `finished: false`). Đây là bình thường, KHÔNG phải lỗi.
+- Khi `finished` là `false`, đọc `progress` (`phase`, `ahead`, `eta_seconds`) để báo tiến độ và tiếp tục gọi `get_job(job_id, wait_seconds=50)` (hoặc `GET /v1/jobs/{id}?wait=50`) cho tới khi `finished` là `true`. Không tự đặt timeout, không huỷ hay tạo lại job chỉ vì đang chờ hàng.
+- Nếu số tài khoản > số proxy, hub chỉ chạy số tài khoản tương ứng với số proxy và tạm dừng các tài khoản dư.
+
+TẠO BẰNG REST API (hoặc dùng MCP tool tương ứng)
+- Video: công cụ create_video, hoặc POST /v1/videos
+- Ảnh: công cụ create_image, hoặc POST /v1/images
+Body JSON:
+  prompt        bắt buộc
+  provider      "muse" (mặc định) hoặc "auto"
+  save_to       bắt buộc, đường dẫn đầy đủ tới file MỚI (.mp4 hoặc .png)
+  aspect_ratio  "9:16" (mặc định) hoặc "16:9" (ảnh có thêm "1:1", "3:4", "4:3")
+  duration      số giây cho video (1-60)
+  style         chỉ cho ảnh: "phone" (mặc định) hoặc "as_written"
+  image_paths   danh sách đường dẫn ảnh tham chiếu (video tối đa 1, ảnh tối đa 4)
+
+NHẬN KẾT QUẢ
+- MCP: get_job(job_id, wait_seconds=50), hoặc REST: GET /v1/jobs/{id}?wait=50 cho tới khi "finished" là true.
+- Xem trước kết quả: look_at_result(job_id) hoặc GET /v1/jobs/{id}/preview.
+- Lỗi tạm thời / chưa rõ: recheck_job(job_id) hoặc POST /v1/jobs/{id}/recheck.
